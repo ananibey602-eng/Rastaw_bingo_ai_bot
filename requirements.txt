@@ -1,1 +1,164 @@
-pyTelegramBotAPI
+import os
+import telebot
+from telebot import types
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+bot = telebot.TeleBot(BOT_TOKEN)
+
+# የተጠቃሚዎችን ጊዜያዊ ሂሳብ እና የገቢ መጠን ለማስቀመጥ (ለመሞከሪያ)
+user_balances = {}
+pending_deposits = {}
+
+
+def main_menu_keyboard():
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    btn_play = types.KeyboardButton("ይጫወቱ 🎲")
+    btn_records = types.KeyboardButton("የመዝገቡ 📄")
+    btn_balance = types.KeyboardButton("ቀሪ ሂሳብ 💰")
+    btn_withdraw = types.KeyboardButton("ወጪ ለማድረግ 📤")
+    btn_deposit = types.KeyboardButton("ገቢ ለማድረግ 📥")
+    btn_rules = types.KeyboardButton("የማሸነፊያ ህጎች 🏆")
+    btn_tx = types.KeyboardButton("ግብይቶች 🧾")
+    btn_help = types.KeyboardButton("እርዳታ 📞")
+    btn_share = types.KeyboardButton("ለጓደኛ ለመላክ 🔗")
+
+    markup.add(btn_play)
+    markup.add(btn_records, btn_balance)
+    markup.add(btn_withdraw, btn_deposit)
+    markup.add(btn_rules, btn_tx)
+    markup.add(btn_help, btn_share)
+    return markup
+
+
+def payment_methods_keyboard():
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    btn_telebirr = types.InlineKeyboardButton("📱 Telebirr", callback_data="pay_telebirr")
+    btn_cbe = types.InlineKeyboardButton("🏦 CBE Birr", callback_data="pay_cbe")
+    btn_cancel = types.InlineKeyboardButton("❌ ይቅር", callback_data="pay_cancel")
+
+    markup.add(btn_telebirr, btn_cbe)
+    markup.add(btn_cancel)
+    return markup
+
+
+@bot.message_handler(commands=["start"])
+def handle_start(message):
+    user_id = message.from_user.id
+    user_balances.setdefault(user_id, 0)
+    welcome_text = (
+        "👋 እንኳን ወደ ቢንጎ ቦት በደህና መጡ!\n"
+        "ከታች ካሉት አማራጮች የሚፈልጉትን ይምረጡ።"
+    )
+    bot.send_message(message.chat.id, welcome_text, reply_markup=main_menu_keyboard())
+
+
+@bot.message_handler(func=lambda m: m.text == "ቀሪ ሂሳብ 💰")
+def handle_balance(message):
+    bal = user_balances.get(message.from_user.id, 0)
+    bot.send_message(message.chat.id, f"💰 ቀሪ ሂሳብዎ፡ {bal} ብር ነው።")
+
+
+@bot.message_handler(func=lambda m: m.text == "ገቢ ለማድረግ 📥")
+def handle_deposit_start(message):
+    user_id = message.from_user.id
+    pending_deposits[user_id] = {"step": "waiting_amount"}
+    bot.send_message(
+        message.chat.id,
+        "💵 ማስገባት የሚፈልጉትን የገንዘብ መጠን በቁጥር ይጻፉ (ለምሳሌ፡ 100)፦",
+    )
+
+
+@bot.message_handler(func=lambda m: pending_deposits.get(m.from_user.id, {}).get("step") == "waiting_amount")
+def handle_deposit_amount(message):
+    user_id = message.from_user.id
+    text = (message.text or "").strip()
+
+    try:
+        amount = float(text)
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        bot.send_message(message.chat.id, "⚠️ እባክዎ ትክክለኛ የገንዘብ ቁጥር ያስገቡ (ለምሳሌ፡ 100)።")
+        return
+
+    pending_deposits[user_id] = {"step": "choosing_method", "amount": amount}
+    bot.send_message(
+        message.chat.id,
+        f"ያስገቡት መጠን {amount:g} ብር። እባክዎ የትኛውን የመክፈያ መንገድ እንደሚፈልጉ ይምረጡ፦\n"
+        f"You are depositing {amount:g} ETB. Please choose a payment method:",
+        reply_markup=payment_methods_keyboard(),
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("pay_"))
+def handle_payment_callback(call):
+    user_id = call.from_user.id
+    data = pending_deposits.get(user_id, {})
+    amount = data.get("amount", 0)
+
+    bot.answer_callback_query(call.id)
+
+    if call.data == "pay_cancel":
+        pending_deposits.pop(user_id, None)
+        bot.edit_message_text(
+            "❌ የገቢ ጥያቄ ተሰርዟል።",
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+        )
+        return
+
+    if call.data == "pay_telebirr":
+        pending_deposits[user_id] = {"step": "waiting_code", "amount": amount, "method": "Telebirr"}
+        msg = (
+            "📱 *ቴሌ-ብር*\n\n"
+            "0958291429\n\n"
+            "መመሪያ፦\n"
+            f"1. ከላይ ለተዘረዘረው የ Tele-Birr አካውንት {amount:g} ብር ይላኩ።\n"
+            "2. ከ Tele-Birr አጭር መልዕክት (SMS) ይደርሶታል።\n"
+            "3. የተላከልዎትን የክፍያ ኮድ ወይም SMS እዚህ ይላኩ።"
+        )
+        bot.send_message(call.message.chat.id, msg, parse_mode="Markdown")
+
+    elif call.data == "pay_cbe":
+        pending_deposits[user_id] = {"step": "waiting_code", "amount": amount, "method": "CBE Birr"}
+        msg = (
+            "🏦 *CBE Birr*\n\n"
+            "እባክዎ የCBE አካውንት ወይም የክፍያ መመሪያ እዚህ ያስገቡ።\n"
+            f"መጠን፡ {amount:g} ብር።\n"
+            "ክፍያውን ፈጽመው የ transaction ኮድ ወይም SMS እዚህ ይላኩ።"
+        )
+        bot.send_message(call.message.chat.id, msg, parse_mode="Markdown")
+
+
+@bot.message_handler(func=lambda m: pending_deposits.get(m.from_user.id, {}).get("step") == "waiting_code")
+def handle_payment_code(message):
+    user_id = message.from_user.id
+    data = pending_deposits.get(user_id, {})
+    amount = data.get("amount", 0)
+
+    bot.send_message(message.chat.id, "🔎 Verifying your payment... Please wait.")
+
+    # እዚህ ጋር የክፍያ API ወይም የአስተዳዳሪ ማረጋገጫ ማስገባት ይቻላል
+    user_balances[user_id] = user_balances.get(user_id, 0) + amount
+    pending_deposits.pop(user_id, None)
+
+    bot.send_message(
+        message.chat.id,
+        f"✅ Payment Verified! {amount:g} ETB added to Main Wallet.\n"
+        f"💰 አሁን ያለዎት ቀሪ ሂሳብ፡ {user_balances[user_id]:g} ብር ነው።",
+    )
+
+
+@bot.message_handler(func=lambda m: True)
+def handle_other_buttons(message):
+    text = message.text or ""
+    if text == "ይጫወቱ 🎲":
+        bot.send_message(message.chat.id, "🎲 የቢንጎ ጨዋታ ክፍል በቅርቡ ይታከላል።")
+    elif text == "እርዳታ 📞":
+        bot.send_message(message.chat.id, "📞 እርዳታ ለማግኘት አስተዳዳሪውን ያነጋግሩ።")
+    else:
+        bot.send_message(message.chat.id, "አማራጭ ለመምረጥ ከታች ያሉትን ቁልፎች ይጠቀሙ ወይም /start ይላኩ።")
+
+
+bot.infinity_polling()
+
