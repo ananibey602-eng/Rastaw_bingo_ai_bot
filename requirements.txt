@@ -1,4 +1,4 @@
-import os
+pyTelegramBotAPI
 import telebot
 from telebot import types
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
