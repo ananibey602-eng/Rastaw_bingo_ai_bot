@@ -1,5 +1,4 @@
 pyTelegramBot
-from telebot import types
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 bot = telebot.TeleBot(BOT_TOKEN)
 # የተጠቃሚዎችን ጊዜያዊ ሂሳብ እና የገቢ መጠን ለማስቀመጥ (ለመሞከሪያ)
