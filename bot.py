@@ -115,10 +115,7 @@ def handle_call_number(message):
     elif num <= 60:
         letter = "G"
     else:
-        letter = "O"
-
-    bot.send_message(cid, f"📣 የተጠራ ቁጥር፦ *{letter}-{num}* (ጠቅላላ፦ {len(game['called'])}/75)", parse_mode="Markdown")
-
+        letter = "O"   bot.send_message(cid, f"📣 የተጠራ ቁጥር፦ *{letter}-{num}* (ጠቅላላ፦ {len(game['called'])}/75)", parse_mode="Markdown")
 print("Bot started...")
 bot.infinity_polling(none_stop=True)
 
