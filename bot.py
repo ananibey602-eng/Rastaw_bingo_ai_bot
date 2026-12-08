@@ -13,6 +13,8 @@ if not TOKEN:
 AGENT_PHONE = os.environ.get("AGENT_PHONE", "0964600674").strip()
 AGENT_NAME = os.environ.get("AGENT_NAME", "Zeleke Belay").strip()
 SUPPORT_HANDLE = os.environ.get("SUPPORT_HANDLE", "Zeleke Belay").strip()
+
+NEW_USER_BONUS = 10.0
 MAX_CARDS_PER_USER = 4
 
 bot = telebot.TeleBot(TOKEN)
@@ -40,35 +42,55 @@ users_data = {}
 waiting_withdraw = {}
 pending_deposits = {}
 waiting_card_input = {}
-game_sessions = {}       # user_id -> {"stake": float, "game_id": str, "cards": [int], "called": [int]}
+game_sessions = {}
 used_tx_codes = set()
 state_lock = threading.Lock()
-
-
-def get_user_by_id(uid, first_name="ተጫዋች"):
-    clean_name = first_name or "ተጫዋች"
-    with state_lock:
-        if uid not in users_data:
-            users_data[uid] = {
-                "name": clean_name,
-                "phone": "ያልተመዘገበ",
-                "main_wallet": 0.00,
-                "game_wallet": 0.00,
-                "coins": 0,
-                "transactions": [],
-            }
-        else:
-            users_data[uid]["name"] = clean_name
-        return users_data[uid]
-
-
-def get_user(message):
-    return get_user_by_id(message.from_user.id, message.from_user.first_name)
 
 
 def add_tx(u, tx_type, amount):
     u["transactions"].append(f"{tx_type}: {amount:.2f} ብር")
     u["transactions"] = u["transactions"][-10:]
+
+
+def get_or_create_user(uid, first_name="ተጫዋች"):
+    clean_name = first_name or "ተጫዋች"
+    with state_lock:
+        is_new = uid not in users_data
+        if is_new:
+            users_data[uid] = {
+                "name": clean_name,
+                "phone": "ያልተመዘገበ",
+                "main_wallet": NEW_USER_BONUS,
+                "game_wallet": 0.00,
+                "coins": 0,
+                "bonus_given": True,
+                "transactions": [f"የአዲስ ተጠቃሚ ቦነስ: +{NEW_USER_BONUS:.2f} ብር"],
+            }
+        else:
+            users_data[uid]["name"] = clean_name
+            if not users_data[uid].get("bonus_given"):
+                users_data[uid]["main_wallet"] += NEW_USER_BONUS
+                users_data[uid]["bonus_given"] = True
+                add_tx(users_data[uid], "የአዲስ ተጠቃሚ ቦነስ", NEW_USER_BONUS)
+        return users_data[uid], is_new
+
+
+def get_user(message):
+    u, _ = get_or_create_user(message.from_user.id, message.from_user.first_name)
+    return u
+
+
+def ensure_game_wallet(u, needed_amount):
+    """Transfer from main_wallet to game_wallet automatically if needed."""
+    if u["game_wallet"] >= needed_amount:
+        return True
+    shortfall = needed_amount - u["game_wallet"]
+    if u["main_wallet"] < shortfall:
+        return False
+    u["main_wallet"] -= shortfall
+    u["game_wallet"] += shortfall
+    add_tx(u, "ወደ ጨዋታ ኪስ ዝውውር", shortfall)
+    return True
 
 
 def main_menu():
@@ -149,8 +171,8 @@ def build_payment_instructions(amount, method_label):
         "(ቁጥሩን ኮፒ ለማድረግ ስልክ ቁጥሩን 1 ጊዜ ይንኩ)\n\n"
         "መመሪያ፦\n"
         f"1. ከላይ ለተዘረዘረው የ {method_label} አካውንት ({AGENT_NAME}) *{amount:.0f} ብር* ይላኩ።\n"
-        "2. ከክፍያ በኋላ የሚደርሰዎትን የክፍያ መልእክት / ኮድ (Transaction ID) ሙሉ ኮፒ ያድርጉ።\n"
-        "3. ኮዱን አሁን እዚህ ላይ ፔስት ያድርጉ።\n\n"
+        "2. ከክፍያ በኋላ የሚደርሰዎትን የክፍያ መልእክት / *Transaction ኮድ* ሙሉ ኮፒ ያድርጉ።\n"
+        "3. ኮዱን አሁን እዚህ ላይ ፔስት ያድርጉና ይላኩ፤ ባላንስዎ ሲገባ *🎲 ይጫወቱ* ብለው ይግቡ።\n\n"
         f"📞 ድጋፍ: *{SUPPORT_HANDLE}*"
     )
 
@@ -174,13 +196,20 @@ def card_selection_kb():
 
 @bot.message_handler(commands=["start"])
 def handle_start(message):
-    u = get_user(message)
+    u, is_new = get_or_create_user(message.from_user.id, message.from_user.first_name)
     with state_lock:
         pending_deposits.pop(message.from_user.id, None)
         waiting_card_input.pop(message.from_user.id, None)
+
+    bonus_note = (
+        f"🎁 *እንኳን ደህና መጡ!* የአዲስ ተጠቃሚ *{NEW_USER_BONUS:.0f} ብር* ቦነስ ወደ ዋና የኪስ ቦርሳዎ ገብቷል።\n\n"
+        if is_new
+        else ""
+    )
     text = (
         f"👋🙂 አኧምዤ, *{u['name']}*! ወደ ቢንጎ ቦት እንኳን በደህና መጡ!\n"
         "ከታች ያለውን አማራጭ ይምረጡ.\n\n"
+        + bonus_note
         + format_account_info(u)
     )
     bot.send_message(message.chat.id, text, parse_mode="Markdown", reply_markup=main_menu())
@@ -212,7 +241,6 @@ def handle_contact(message):
     contact = message.contact
     if not contact:
         return
-    uid = message.from_user.id
     u = get_user(message)
     with state_lock:
         u["phone"] = contact.phone_number
@@ -222,7 +250,8 @@ def handle_contact(message):
         message.chat.id,
         f"✅ ስልክ ቁጥርዎ ተመዝግቧል!\n"
         f"• ስም: *{u['name']}*\n"
-        f"• ስልክ: *{u['phone']}*",
+        f"• ስልክ: *{u['phone']}*\n"
+        f"💰 ዋና የኪስ ቦርሳ: *{u['main_wallet']:.2f} ብር*",
         parse_mode="Markdown",
         reply_markup=main_menu(),
     )
@@ -299,7 +328,7 @@ def on_deposit_cancel(call):
     with state_lock:
         pending_deposits.pop(call.from_user.id, None)
     bot.answer_callback_query(call.id, "ተሰርዟል")
-    bot.send_message(call.message.chat.id, "❌ የገቢ ጥያቄ ተሰርዟል።")
+    bot.send_message(call.message.chat.id, "❌ የገቢ ጥያቄ ተሰርዟል።", reply_markup=main_menu())
 
 
 @bot.message_handler(
@@ -323,7 +352,7 @@ def handle_payment_proof(message):
     uid = message.from_user.id
     proof_text = message.text.strip()
     if len(proof_text) < 4:
-        bot.send_message(message.chat.id, "እባክዎ ትክክለኛ የክፍያ ኮድ ወይም መልእክት ያስገቡ።")
+        bot.send_message(message.chat.id, "እባክዎ ትክክለኛ የክፍያ Transaction ኮድ ወይም መልእክት ያስገቡ።")
         return
 
     with state_lock:
@@ -331,7 +360,7 @@ def handle_payment_proof(message):
         if not dep:
             return
         if proof_text.upper() in used_tx_codes:
-            bot.send_message(message.chat.id, "⚠️ ይህ የክፍያ ኮድ ቀደም ሲል ጥቅም ላይ ውሏል።")
+            bot.send_message(message.chat.id, "⚠️ ይህ የ Transaction ኮድ ቀደም ሲል ጥቅም ላይ ውሏል።")
             return
         used_tx_codes.add(proof_text.upper())
         amt = dep["amount"]
@@ -343,13 +372,14 @@ def handle_payment_proof(message):
     u = get_user(message)
     with state_lock:
         u["main_wallet"] += amt
-        add_tx(u, f"ገቢ ({method})", amt)
+        add_tx(u, f"ገቢ ({method}) [{proof_text[:12]}]", amt)
         bal = u["main_wallet"]
 
     try:
         bot.edit_message_text(
             f"✅ Payment Verified! *{amt:.0f} ETB* added to Main Wallet.\n"
-            f"💰 ዋና የኪስ ቦርሳ: *{bal:.2f} ብር*",
+            f"💰 ዋና የኪስ ቦርሳ: *{bal:.2f} ብር*\n\n"
+            "አሁን ወደ ጨዋታ ለመግባት *🎲 ይጫወቱ* የሚለውን ይጫኑ።",
             chat_id=message.chat.id,
             message_id=status_msg.message_id,
             parse_mode="Markdown",
@@ -358,8 +388,10 @@ def handle_payment_proof(message):
         bot.send_message(
             message.chat.id,
             f"✅ Payment Verified! *{amt:.0f} ETB* added to Main Wallet.\n"
-            f"💰 ዋና የኪስ ቦርሳ: *{bal:.2f} ብር*",
+            f"💰 ዋና የኪስ ቦርሳ: *{bal:.2f} ብር*\n\n"
+            "አሁን ወደ ጨዋታ ለመግባት *🎲 ይጫወቱ* የሚለውን ይጫኑ።",
             parse_mode="Markdown",
+            reply_markup=main_menu(),
         )
 
 
@@ -376,7 +408,7 @@ def handle_play_menu(message):
     bot.send_message(
         message.chat.id,
         f"🎲 *የመወራረጃ ብር መጠን ይምረጡ:*\n"
-        f"💰 አጠቃላይ ባላንስ: *{total_bal:.2f} ብር*\n"
+        f"💰 አጠቃላይ ባላንስ: *{total_bal:.2f} ብር* (ዋና: *{u['main_wallet']:.2f}* | ጨዋታ: *{u['game_wallet']:.2f}*)\n"
         f"🎟 ካርቴላ: *1 - 600* (እስከ *{MAX_CARDS_PER_USER}* ካርቴላ ብቻ)",
         parse_mode="Markdown",
         reply_markup=kb,
@@ -388,7 +420,7 @@ def on_stake_chosen(call):
     stake = float(call.data.split("_")[1])
     uid = call.from_user.id
     cid = call.message.chat.id
-    u = get_user_by_id(uid, call.from_user.first_name)
+    u, _ = get_or_create_user(uid, call.from_user.first_name)
 
     with state_lock:
         total_bal = u["main_wallet"] + u["game_wallet"]
@@ -403,6 +435,7 @@ def on_stake_chosen(call):
             )
             return
 
+        ensure_game_wallet(u, stake)
         game_id = "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6))
         game_sessions[uid] = {
             "stake": stake,
@@ -422,7 +455,7 @@ def on_stake_chosen(call):
 
 
 def try_add_card(uid, cid, first_name, card_num):
-    u = get_user_by_id(uid, first_name)
+    u, _ = get_or_create_user(uid, first_name)
     if card_num < 1 or card_num > 600:
         return False, "⚠️ የካርቴላ ቁጥር ከ *1 እስከ 600* ብቻ መሆን አለበት።"
 
@@ -438,16 +471,13 @@ def try_add_card(uid, cid, first_name, card_num):
             return False, f"⚠️ Kartela #{card_num} ቀድሞ ተመርጧል። ሌላ ቁጥር ይምረጡ።"
 
         stake = sess["stake"]
-        if u["game_wallet"] < stake:
-            needed = stake - u["game_wallet"]
-            if u["main_wallet"] < needed:
-                return (
-                    False,
-                    f"❌ *Insufficient balance!* (ባላንስ በቂ አይደለም)\n"
-                    f"የካርቴላ ዋጋ: *{stake:.0f} ብር* | ቀሪ ባላንስ: *{u['main_wallet'] + u['game_wallet']:.2f} ብር*",
-                )
-            u["main_wallet"] -= needed
-            u["game_wallet"] += needed
+        if not ensure_game_wallet(u, stake):
+            total_bal = u["main_wallet"] + u["game_wallet"]
+            return (
+                False,
+                f"❌ *Insufficient balance!* (ባላንስ በቂ አይደለም)\n"
+                f"የካርቴላ ዋጋ: *{stake:.0f} ብር* | ቀሪ ባላንስ: *{total_bal:.2f} ብር*",
+            )
 
         u["game_wallet"] -= stake
         sess["cards"].append(card_num)
@@ -583,6 +613,7 @@ def handle_withdraw_amount(message):
 def handle_rules(message):
     rules_text = (
         "🏆 *የአሸናፊያ ህጎች (Bingo Rules):*\n\n"
+        f"• አዲስ ተመዝጋቢ *{NEW_USER_BONUS:.0f} ብር* ቦነስ ያገኛል።\n"
         f"1. በ *🎲 ይጫወቱ* የብር መጠን ይምረጡ እና እስከ *{MAX_CARDS_PER_USER} ካርቴላ* (1–600) ይምረጡ።\n"
         "2. በጨዋታ ጊዜ የሚጠሩትን ቁጥሮች በካርቴላዎ ላይ ይከታተሉ።\n"
         "3. አንድ ሙሉ መስመር (አግድም፣ ቋሚ፣ ሰያፍ) ወይም 4 ማዕዘን ሲያሟሉ ያሸንፋሉ።"
@@ -627,6 +658,7 @@ def handle_invite(message):
 
 print("Bot running...")
 bot.infinity_polling(none_stop=True)
+
 
 
 
