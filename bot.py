@@ -17,7 +17,9 @@ SUPPORT_HANDLE = os.environ.get("SUPPORT_HANDLE", "Zeleke Belay").strip()
 NEW_USER_BONUS = 10.0
 MAX_CARDS_PER_USER = 4
 SELECTION_SECONDS = 40
-CARDS_PER_PAGE = 50  # 12 pages covering 1..600
+CARDS_PER_PAGE = 50
+AUTO_DRAW_INTERVAL = 3.0
+HOUSE_CUT_RATIO = 0.10  # 10% platform fee, 90% derash (or full pool if solo)
 
 bot = telebot.TeleBot(TOKEN)
 
@@ -45,7 +47,15 @@ waiting_withdraw = {}
 pending_deposits = {}
 game_sessions = {}
 used_tx_codes = set()
+round_counter = 1000
 state_lock = threading.Lock()
+
+
+def next_game_id():
+    global round_counter
+    round_counter += 1
+    suffix = random.randint(10, 99)
+    return f"MB-{round_counter}{suffix}"
 
 
 def add_tx(u, tx_type, amount):
@@ -93,6 +103,15 @@ def ensure_game_wallet(u, needed_amount):
     return True
 
 
+def compute_derash(sess):
+    card_count = max(1, len(sess["cards"]))
+    # Simulated table pool + player's own card stakes so derash always reflects active cards
+    estimated_players_factor = max(2, card_count + 1)
+    gross_pool = sess["stake"] * card_count * estimated_players_factor
+    derash = gross_pool * (1.0 - HOUSE_CUT_RATIO)
+    return round(derash, 2)
+
+
 def main_menu():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
     kb.row("🎲 ይጫወቱ")
@@ -111,12 +130,14 @@ def share_contact_menu():
 
 
 def format_account_info(u):
+    total_bal = u["main_wallet"] + u["game_wallet"]
     return (
         "👤 *የሂሳብ መረጃ:*\n\n"
         f"ስም: *{u['name']}*\n"
         f"ስልክ: *{u['phone']}*\n\n"
         f"💰 ዋና የኪስ ቦርሳ: *{u['main_wallet']:.2f} ብር*\n"
         f"🎮 የመጫወቻ ኪስ: *{u['game_wallet']:.2f} ብር*\n"
+        f"💵 ጠቅላላ ባላንስ: *{total_bal:.2f} ብር*\n"
         f"🪙 ሳንቲም: *{u['coins']}*"
     )
 
@@ -149,6 +170,35 @@ def format_card_text(card_num, called_set):
                 cells.append(f"{val:>2}")
         lines.append(" ".join(cells))
     return "\n".join(lines)
+
+
+def check_card_bingo(card_num, called_set):
+    """Returns (is_bingo, pattern_name) if row, column, diagonal, or 4 corners are completed."""
+    grid = get_card_grid(card_num)
+
+    def marked(r, c):
+        v = grid[r][c]
+        return v == 0 or v in called_set
+
+    for r in range(5):
+        if all(marked(r, c) for c in range(5)):
+            return True, f"ረድፍ #{r + 1} (Row)"
+
+    for c in range(5):
+        if all(marked(r, c) for r in range(5)):
+            col_names = ["B", "I", "N", "G", "O"]
+            return True, f"አምድ {col_names[c]} (Column)"
+
+    if all(marked(i, i) for i in range(5)):
+        return True, "ሰያፍ \\ (Diagonal)"
+
+    if all(marked(i, 4 - i) for i in range(5)):
+        return True, "ሰያፍ / (Diagonal)"
+
+    if marked(0, 0) and marked(0, 4) and marked(4, 0) and marked(4, 4):
+        return True, "4 ማዕዘን (4 Corners)"
+
+    return False, ""
 
 
 def letter_for_num(num):
@@ -184,21 +234,26 @@ def payment_action_kb(phone):
     return kb
 
 
-def build_kartela_board(sess):
+def build_kartela_board(u, sess):
     page = sess.get("page", 0)
-    total_pages = 600 // CARDS_PER_PAGE  # 12 pages
+    total_pages = 600 // CARDS_PER_PAGE  # 12 pages of 50 cards
     page = max(0, min(page, total_pages - 1))
     start_num = page * CARDS_PER_PAGE + 1
     end_num = start_num + CARDS_PER_PAGE - 1
 
     remaining_sec = max(0, int(sess["deadline"] - time.time()))
     selected = sess["cards"]
+    total_bal = u["main_wallet"] + u["game_wallet"]
+    derash = compute_derash(sess)
 
+    # Balance placed ABOVE the number picker grid
     text = (
-        f"🎮 *MELATAW BINGO* | GAME ID: `{sess['game_id']}`\n"
-        f"💵 መወራረጃ: *{sess['stake']:.0f} ብር* | ⏳ *የቀረ ሰዓት: {remaining_sec}s*\n"
-        f"🎟 የተመረጡ ({len(selected)}/{MAX_CARDS_PER_USER}): *{selected if selected else 'ምንም'}*\n"
-        f"📋 ካርቴላዎች *{start_num} - {end_num}* (ገጽ {page + 1}/{total_pages}) — ቁጥር ይንኩ፦"
+        f"💰 *ባላንስዎ:* ዋና *{u['main_wallet']:.2f} ብር* | ጨዋታ *{u['game_wallet']:.2f} ብር* | ጠቅላላ *{total_bal:.2f} ብር*\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎮 *GAME ID:* `{sess['game_id']}` | 💵 መወራረጃ: *{sess['stake']:.0f} ብር*\n"
+        f"🏆 ግምታዊ ደራሽ: *{derash:.2f} ብር* | ⏳ የቀረ ሰዓት: *{remaining_sec}s*\n"
+        f"🎟 የተያዙ ካርቴላዎች ብዛት: *{len(selected)}/{MAX_CARDS_PER_USER}* -> *{selected if selected else 'ምንም'}*\n"
+        f"📋 የካርቴላ ሰንጠረዥ (*{start_num} - {end_num}* | ገጽ {page + 1}/{total_pages}):"
     )
 
     kb = types.InlineKeyboardMarkup(row_width=5)
@@ -216,7 +271,6 @@ def build_kartela_board(sess):
         nav_row.append(types.InlineKeyboardButton("ቀጣይ ➡️", callback_data=f"kpage_{page + 1}"))
     kb.row(*nav_row)
 
-    # Quick range jump buttons (1-100, 101-200, ..., 501-600)
     kb.row(
         types.InlineKeyboardButton("1-100", callback_data="kpage_0"),
         types.InlineKeyboardButton("101-200", callback_data="kpage_2"),
@@ -227,65 +281,141 @@ def build_kartela_board(sess):
         types.InlineKeyboardButton("401-500", callback_data="kpage_8"),
         types.InlineKeyboardButton("501-600", callback_data="kpage_10"),
     )
-    kb.row(types.InlineKeyboardButton("▶️ አሁኑኑ ጀምር (Start Game)", callback_data="kstart_now"))
+    kb.row(types.InlineKeyboardButton("▶️ ጨዋታ ጀምር (Start)", callback_data="kstart_now"))
     return text, kb
 
 
-def start_game_round(uid, cid, game_id):
+def live_play_kb():
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("🎉 BINGO!", callback_data="claim_bingo"))
+    return kb
+
+
+def format_live_game_status(sess):
+    called = sess["called"]
+    latest = called[-1] if called else None
+    latest_str = f"{letter_for_num(latest)}-{latest}" if latest else "በመጀመር ላይ..."
+    recent_str = ", ".join(f"{letter_for_num(x)}-{x}" for x in called[-8:]) if called else "-"
+    derash = compute_derash(sess)
+    cards = sess["cards"]
+    called_set = set(called)
+
+    cards_section = "\n\n".join(format_card_text(c, called_set) for c in cards)
+    return (
+        f"🔴 *ቀጥታ ጨዋታ በሂደት ላይ* | GAME ID: `{sess['game_id']}`\n"
+        f"🏆 *ደራሽ (Prize):* *{derash:.2f} ብር*\n"
+        f"🎟 *የተያዙ ካርቴላዎች ብዛት:* *{len(cards)}* (`{cards}`)\n"
+        f"🔢 *የተጠራ ቁጥር ብዛት:* *{len(called)}/75*\n"
+        f"📣 *አሁን የተጠራ:* *{latest_str}*\n"
+        f"🕒 *የቅርብ ጥሪዎች:* `{recent_str}`\n\n"
+        f"{cards_section}"
+    )
+
+
+def auto_call_loop(uid, cid, game_id, live_msg_id):
+    """Automatically calls a new B-I-N-G-O number every AUTO_DRAW_INTERVAL seconds."""
+    while True:
+        time.sleep(AUTO_DRAW_INTERVAL)
+        with state_lock:
+            sess = game_sessions.get(uid)
+            if not sess or sess["game_id"] != game_id or not sess.get("active"):
+                return
+            remaining = [n for n in range(1, 76) if n not in sess["called"]]
+            if not remaining:
+                sess["active"] = False
+                new_id = next_game_id()
+                msg_text = (
+                    f"⏹ *75 ቁጥሮች ተጠርተዋል!* (GAME ID: `{game_id}` ተጠናቋል)\n"
+                    f"🔄 *ቀጣይ አዲስ GAME ID:* `{new_id}` — እንደገና ለመጫወት *🎲 ይጫወቱ* ይጫኑ።"
+                )
+                try:
+                    bot.send_message(cid, msg_text, parse_mode="Markdown")
+                except Exception:
+                    pass
+                return
+
+            drawn = random.choice(remaining)
+            sess["called"].append(drawn)
+            status_text = format_live_game_status(sess)
+
+        try:
+            bot.edit_message_text(
+                status_text,
+                chat_id=cid,
+                message_id=live_msg_id,
+                parse_mode="Markdown",
+                reply_markup=live_play_kb(),
+            )
+        except Exception:
+            pass
+
+
+def start_game_round(uid, cid, first_name, game_id):
+    u, _ = get_or_create_user(uid, first_name)
     with state_lock:
         sess = game_sessions.get(uid)
         if not sess or sess["game_id"] != game_id or sess.get("started"):
             return
         sess["started"] = True
         cards = list(sess["cards"])
-        stake = sess["stake"]
+        board_msg_id = sess.get("board_msg_id")
 
     if not cards:
+        new_id = next_game_id()
+        expire_text = (
+            f"⏰ *የመምረጫ ሰዓት ({SELECTION_SECONDS}s) አልቋል!*\n"
+            f"ምንም ካርቴላ ስላልመረጡ ዙሩ ተሰርዟል።\n"
+            f"🔄 አዲስ GAME ID: `{new_id}` — ለመጫወት *🎲 ይጫወቱ* ይጫኑ።"
+        )
         try:
-            bot.edit_message_text(
-                f"⏰ *የመምረጫ ሰዓት ({SELECTION_SECONDS}s) አልቋል!*\n"
-                "ምንም ካርቴላ ስላልመረጡ ጨዋታው ተሰርዟል። እንደገና ለመሞከር *🎲 ይጫወቱ* ይጫኑ።",
-                chat_id=cid,
-                message_id=sess["board_msg_id"],
-                parse_mode="Markdown",
-            )
+            if board_msg_id:
+                bot.edit_message_text(
+                    expire_text,
+                    chat_id=cid,
+                    message_id=board_msg_id,
+                    parse_mode="Markdown",
+                )
+            else:
+                bot.send_message(cid, expire_text, parse_mode="Markdown")
         except Exception:
-            bot.send_message(
-                cid,
-                f"⏰ *የመምረጫ ሰዓት ({SELECTION_SECONDS}s) አልቋል!* እንደገና ለመሞከር *🎲 ይጫወቱ* ይጫኑ።",
-                parse_mode="Markdown",
-            )
+            bot.send_message(cid, expire_text, parse_mode="Markdown")
         return
 
     with state_lock:
+        sess["active"] = True
         first_num = random.randint(1, 75)
-        sess["called"].append(first_num)
-        called_set = set(sess["called"])
+        sess["called"] = [first_num]
+        status_text = format_live_game_status(sess)
 
-    cards_preview = "\n\n".join(format_card_text(c, called_set) for c in cards)
-    play_kb = types.InlineKeyboardMarkup()
-    play_kb.add(types.InlineKeyboardButton("📢 ቀጣይ ቁጥር ጥራ (Draw)", callback_data="draw_next_num"))
-
-    bot.send_message(
+    live_msg = bot.send_message(
         cid,
-        f"🚀 *ጨዋታ ተጀምሯል!* (GAME ID: `{game_id}`)\n"
-        f"🎟 ካርቴላዎች ({len(cards)}): *{cards}* | መወራረጃ: *{stake:.0f} ብር*\n"
-        f"📣 የመጀመሪያ ጥሪ: *{letter_for_num(first_num)}-{first_num}* (`1/75`)\n\n"
-        f"{cards_preview}",
+        status_text,
         parse_mode="Markdown",
-        reply_markup=play_kb,
+        reply_markup=live_play_kb(),
     )
+    with state_lock:
+        if uid in game_sessions and game_sessions[uid]["game_id"] == game_id:
+            game_sessions[uid]["live_msg_id"] = live_msg.message_id
+
+    threading.Thread(
+        target=auto_call_loop,
+        args=(uid, cid, game_id, live_msg.message_id),
+        daemon=True,
+    ).start()
 
 
-def run_selection_countdown(uid, cid, game_id, msg_id):
-    for elapsed in range(5, SELECTION_SECONDS + 1, 5):
-        time.sleep(5)
+def run_selection_countdown(uid, cid, first_name, game_id, msg_id):
+    step = 5
+    steps_count = SELECTION_SECONDS // step
+    for _ in range(steps_count):
+        time.sleep(step)
         with state_lock:
             sess = game_sessions.get(uid)
             if not sess or sess["game_id"] != game_id or sess.get("started"):
                 return
             rem = max(0, int(sess["deadline"] - time.time()))
-            text, kb = build_kartela_board(sess)
+            u, _ = get_or_create_user(uid, first_name)
+            text, kb = build_kartela_board(u, sess)
 
         if rem <= 0:
             break
@@ -300,7 +430,7 @@ def run_selection_countdown(uid, cid, game_id, msg_id):
         except Exception:
             pass
 
-    start_game_round(uid, cid, game_id)
+    start_game_round(uid, cid, first_name, game_id)
 
 
 @bot.message_handler(commands=["start"])
@@ -515,9 +645,10 @@ def handle_play_menu(message):
     )
     bot.send_message(
         message.chat.id,
+        f"💰 *ባላንስዎ:* ዋና *{u['main_wallet']:.2f} ብር* | ጨዋታ *{u['game_wallet']:.2f} ብር* | ጠቅላላ *{total_bal:.2f} ብር*\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
         f"🎲 *የመወራረጃ ብር መጠን ይምረጡ:*\n"
-        f"💰 አጠቃላይ ባላንስ: *{total_bal:.2f} ብር* (ዋና: *{u['main_wallet']:.2f}* | ጨዋታ: *{u['game_wallet']:.2f}*)\n"
-        f"🎟 ካርቴላ: *1 - 600* (እስከ *{MAX_CARDS_PER_USER}* ካርቴላ | የመምረጫ ሰዓት: *{SELECTION_SECONDS}s*)",
+        f"🎟 ካርቴላ: *1 - 600* (እስከ *{MAX_CARDS_PER_USER}* ካርቴላ | ሰዓት: *{SELECTION_SECONDS}s*)",
         parse_mode="Markdown",
         reply_markup=kb,
     )
@@ -528,7 +659,8 @@ def on_stake_chosen(call):
     stake = float(call.data.split("_")[1])
     uid = call.from_user.id
     cid = call.message.chat.id
-    u, _ = get_or_create_user(uid, call.from_user.first_name)
+    first_name = call.from_user.first_name
+    u, _ = get_or_create_user(uid, first_name)
 
     with state_lock:
         total_bal = u["main_wallet"] + u["game_wallet"]
@@ -543,7 +675,7 @@ def on_stake_chosen(call):
             )
             return
 
-        game_id = "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6))
+        game_id = next_game_id()
         sess = {
             "stake": stake,
             "game_id": game_id,
@@ -552,12 +684,14 @@ def on_stake_chosen(call):
             "page": 0,
             "deadline": time.time() + SELECTION_SECONDS,
             "started": False,
+            "active": False,
             "board_msg_id": None,
+            "live_msg_id": None,
         }
         game_sessions[uid] = sess
-        board_text, board_kb = build_kartela_board(sess)
+        board_text, board_kb = build_kartela_board(u, sess)
 
-    bot.answer_callback_query(call.id, f"{stake:.0f} ብር — 40s ካርቴላ ምረጥ!")
+    bot.answer_callback_query(call.id, f"GAME ID: {game_id} | {stake:.0f} ብር")
     sent = bot.send_message(cid, board_text, parse_mode="Markdown", reply_markup=board_kb)
     with state_lock:
         if uid in game_sessions and game_sessions[uid]["game_id"] == game_id:
@@ -565,7 +699,7 @@ def on_stake_chosen(call):
 
     threading.Thread(
         target=run_selection_countdown,
-        args=(uid, cid, game_id, sent.message_id),
+        args=(uid, cid, first_name, game_id, sent.message_id),
         daemon=True,
     ).start()
 
@@ -574,13 +708,14 @@ def on_stake_chosen(call):
 def on_kartela_page(call):
     uid = call.from_user.id
     new_page = int(call.data.split("_")[1])
+    u, _ = get_or_create_user(uid, call.from_user.first_name)
     with state_lock:
         sess = game_sessions.get(uid)
         if not sess or sess.get("started") or time.time() >= sess["deadline"]:
             bot.answer_callback_query(call.id, "የመምረጫ ሰዓት አልቋል!", show_alert=True)
             return
         sess["page"] = new_page
-        text, kb = build_kartela_board(sess)
+        text, kb = build_kartela_board(u, sess)
 
     bot.answer_callback_query(call.id)
     try:
@@ -636,7 +771,7 @@ def on_kartela_pick(call):
         u["game_wallet"] -= stake
         sess["cards"].append(card_num)
         add_tx(u, f"ካርቴላ #{card_num} ({sess['game_id']})", stake)
-        text, kb = build_kartela_board(sess)
+        text, kb = build_kartela_board(u, sess)
 
     bot.answer_callback_query(call.id, f"✅ Kartela #{card_num} ተመርጧል!")
     try:
@@ -665,37 +800,58 @@ def on_kartela_start_now(call):
         game_id = sess["game_id"]
 
     bot.answer_callback_query(call.id, "🚀 ጨዋታ ተጀመረ!")
-    start_game_round(uid, call.message.chat.id, game_id)
+    start_game_round(uid, call.message.chat.id, call.from_user.first_name, game_id)
 
 
-@bot.callback_query_handler(func=lambda call: call.data == "draw_next_num")
-def on_draw_next_num(call):
+@bot.callback_query_handler(func=lambda call: call.data == "claim_bingo")
+def on_claim_bingo(call):
     uid = call.from_user.id
     cid = call.message.chat.id
+    u, _ = get_or_create_user(uid, call.from_user.first_name)
+
     with state_lock:
         sess = game_sessions.get(uid)
-        if not sess or not sess["cards"]:
-            bot.answer_callback_query(call.id, "መጀመሪያ ቢያንስ 1 ካርቴላ ምረጥ", show_alert=True)
+        if not sess or not sess.get("active"):
+            bot.answer_callback_query(call.id, "ንቁ ጨዋታ የለም።", show_alert=True)
             return
-        remaining = [n for n in range(1, 76) if n not in sess["called"]]
-        if not remaining:
-            bot.answer_callback_query(call.id, "75 ቁጥሮች ተጠርተዋል", show_alert=True)
+
+        called_set = set(sess["called"])
+        winning_info = []
+        for c in sess["cards"]:
+            ok, pat = check_card_bingo(c, called_set)
+            if ok:
+                winning_info.append((c, pat))
+
+        if not winning_info:
+            bot.answer_callback_query(
+                call.id,
+                "❌ ገና BINGO አላሟሉም! ሙሉ ረድፍ፣ አምድ፣ ሰያፍ ወይም 4 ማዕዘን ያሟሉ።",
+                show_alert=True,
+            )
             return
-        num = random.choice(remaining)
-        sess["called"].append(num)
-        called_cnt = len(sess["called"])
-        recent = ", ".join(f"{letter_for_num(x)}-{x}" for x in sess["called"][-6:])
 
-    play_kb = types.InlineKeyboardMarkup()
-    play_kb.add(types.InlineKeyboardButton("📢 ቀጣይ ቁጥር ጥራ (Draw)", callback_data="draw_next_num"))
+        # Valid BINGO confirmed -> stop round, award prize, rotate Game ID
+        sess["active"] = False
+        prize_won = compute_derash(sess)
+        u["main_wallet"] += prize_won
+        add_tx(u, f"🏆 BINGO ሽልማት ({sess['game_id']})", prize_won)
+        finished_id = sess["game_id"]
+        new_id = next_game_id()
+        won_card_num, pattern = winning_info[0]
+        won_card_str = format_card_text(won_card_num, called_set)
+        new_bal = u["main_wallet"]
 
-    bot.answer_callback_query(call.id, f"{letter_for_num(num)}-{num}")
+    bot.answer_callback_query(call.id, f"🎉 BINGO! {prize_won:.2f} ብር አሸነፉ!", show_alert=True)
     bot.send_message(
         cid,
-        f"📣 የተጠራ ቁጥር: *{letter_for_num(num)}-{num}* (`{called_cnt}/75`)\n"
-        f"🕒 የቅርብ ጥሪዎች: `{recent}`",
+        f"🎉🏆 *BINGO! አሸንፈዋል!* (GAME ID: `{finished_id}`)\n"
+        f"📐 ያሟሉት ህግ: *{pattern}*\n"
+        f"💵 *የተገኘ ብር (ደራሽ): +{prize_won:.2f} ብር*\n"
+        f"💰 አዲስ ዋና ቦርሳ ባላንስ: *{new_bal:.2f} ብር*\n\n"
+        f"{won_card_str}\n\n"
+        f"🔄 ቀጣይ ዙር አዲስ GAME ID: `{new_id}` — እንደገና ለመጫወት *🎲 ይጫወቱ* ይጫኑ።",
         parse_mode="Markdown",
-        reply_markup=play_kb,
+        reply_markup=main_menu(),
     )
 
 
@@ -752,8 +908,8 @@ def handle_rules(message):
         "🏆 *የአሸናፊያ ህጎች (Bingo Rules):*\n\n"
         f"• አዲስ ተመዝጋቢ *{NEW_USER_BONUS:.0f} ብር* ቦነስ ያገኛል።\n"
         f"1. በ *🎲 ይጫወቱ* የብር መጠን ይምረጡ እና በ *{SELECTION_SECONDS} ሰከንድ* ውስጥ እስከ *{MAX_CARDS_PER_USER} ካርቴላ* (1–600) ይምረጡ።\n"
-        "2. በጨዋታ ጊዜ የሚጠሩትን ቁጥሮች በካርቴላዎ ላይ ይከታተሉ።\n"
-        "3. አንድ ሙሉ መስመር (አግድም፣ ቋሚ፣ ሰያፍ) ወይም 4 ማዕዘን ሲያሟሉ ያሸንፋሉ።"
+        "2. በጨዋታ ጊዜ ቁጥሮች በራስ-ሰር ይጠራሉ፤ ደራሽ እና የተጠራ ቁጥር ብዛት ይታያሉ።\n"
+        "3. ሙሉ ረድፍ፣ አምድ፣ ሰያፍ ወይም 4 ማዕዘን ሲያሟሉ *🎉 BINGO!* ይጫኑ።"
     )
     bot.send_message(message.chat.id, rules_text, parse_mode="Markdown")
 
@@ -795,6 +951,7 @@ def handle_invite(message):
 
 print("Bot running...")
 bot.infinity_polling(none_stop=True)
+
 
 
 
