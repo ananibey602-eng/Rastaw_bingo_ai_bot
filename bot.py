@@ -13,6 +13,7 @@ if not TOKEN:
 AGENT_PHONE = os.environ.get("AGENT_PHONE", "0964600674").strip()
 AGENT_NAME = os.environ.get("AGENT_NAME", "Zeleke Belay").strip()
 SUPPORT_HANDLE = os.environ.get("SUPPORT_HANDLE", "Zeleke Belay").strip()
+MAX_CARDS_PER_USER = 4
 
 bot = telebot.TeleBot(TOKEN)
 
@@ -38,17 +39,18 @@ threading.Thread(target=start_web_server, daemon=True).start()
 users_data = {}
 waiting_withdraw = {}
 pending_deposits = {}
+waiting_card_input = {}
+game_sessions = {}       # user_id -> {"stake": float, "game_id": str, "cards": [int], "called": [int]}
 used_tx_codes = set()
 state_lock = threading.Lock()
 
 
-def get_user(message):
-    uid = message.from_user.id
-    default_name = message.from_user.first_name or "ተጫዋች"
+def get_user_by_id(uid, first_name="ተጫዋች"):
+    clean_name = first_name or "ተጫዋች"
     with state_lock:
         if uid not in users_data:
             users_data[uid] = {
-                "name": default_name,
+                "name": clean_name,
                 "phone": "ያልተመዘገበ",
                 "main_wallet": 0.00,
                 "game_wallet": 0.00,
@@ -56,8 +58,12 @@ def get_user(message):
                 "transactions": [],
             }
         else:
-            users_data[uid]["name"] = default_name
+            users_data[uid]["name"] = clean_name
         return users_data[uid]
+
+
+def get_user(message):
+    return get_user_by_id(message.from_user.id, message.from_user.first_name)
 
 
 def add_tx(u, tx_type, amount):
@@ -75,6 +81,13 @@ def main_menu():
     return kb
 
 
+def share_contact_menu():
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+    kb.add(types.KeyboardButton("📱 Share Contact (ስልክ አጋራ)", request_contact=True))
+    kb.add(types.KeyboardButton("🔙 ወደ ምናሌ ተመለስ"))
+    return kb
+
+
 def format_account_info(u):
     return (
         "👤 *የሂሳብ መረጃ:*\n\n"
@@ -84,6 +97,48 @@ def format_account_info(u):
         f"🎮 የመጫወቻ ኪስ: *{u['game_wallet']:.2f} ብር*\n"
         f"🪙 ሳንቲም: *{u['coins']}*"
     )
+
+
+def get_card_grid(card_num):
+    rng = random.Random(card_num)
+    cols = {
+        "B": rng.sample(range(1, 16), 5),
+        "I": rng.sample(range(16, 31), 5),
+        "N": rng.sample(range(31, 46), 5),
+        "G": rng.sample(range(46, 61), 5),
+        "O": rng.sample(range(61, 76), 5),
+    }
+    cols["N"][2] = 0
+    return [[cols[c][r] for c in ["B", "I", "N", "G", "O"]] for r in range(5)]
+
+
+def format_card_text(card_num, called_set):
+    grid = get_card_grid(card_num)
+    lines = [f"🎴 *Kartela #{card_num}*", "B   I   N   G   O", "-" * 21]
+    for r in range(5):
+        cells = []
+        for c in range(5):
+            val = grid[r][c]
+            if val == 0:
+                cells.append("★")
+            elif val in called_set:
+                cells.append(f"[{val}]")
+            else:
+                cells.append(f"{val:>2}")
+        lines.append(" ".join(cells))
+    return "\n".join(lines)
+
+
+def letter_for_num(num):
+    if num <= 15:
+        return "B"
+    if num <= 30:
+        return "I"
+    if num <= 45:
+        return "N"
+    if num <= 60:
+        return "G"
+    return "O"
 
 
 def build_payment_instructions(amount, method_label):
@@ -107,11 +162,22 @@ def payment_action_kb(phone):
     return kb
 
 
+def card_selection_kb():
+    kb = types.InlineKeyboardMarkup()
+    kb.add(
+        types.InlineKeyboardButton("🎲 ራስ-ሰር ካርቴላ (1-600)", callback_data="pick_rand_card"),
+        types.InlineKeyboardButton("🔢 ቁጥር አስገባ (1-600)", callback_data="pick_type_card"),
+    )
+    kb.add(types.InlineKeyboardButton("📢 ቁጥር ጥራ (Draw)", callback_data="draw_next_num"))
+    return kb
+
+
 @bot.message_handler(commands=["start"])
 def handle_start(message):
     u = get_user(message)
     with state_lock:
         pending_deposits.pop(message.from_user.id, None)
+        waiting_card_input.pop(message.from_user.id, None)
     text = (
         f"👋🙂 አኧምዤ, *{u['name']}*! ወደ ቢንጎ ቦት እንኳን በደህና መጡ!\n"
         "ከታች ያለውን አማራጭ ይምረጡ.\n\n"
@@ -120,10 +186,10 @@ def handle_start(message):
     bot.send_message(message.chat.id, text, parse_mode="Markdown", reply_markup=main_menu())
 
 
-@bot.message_handler(func=lambda m: m.text == "💰 ቀሪ ሂሳብ")
-def handle_balance(message):
+@bot.message_handler(func=lambda m: m.text == "🔙 ወደ ምናሌ ተመለስ")
+def handle_back_menu(message):
     u = get_user(message)
-    bot.send_message(message.chat.id, format_account_info(u), parse_mode="Markdown")
+    bot.send_message(message.chat.id, format_account_info(u), parse_mode="Markdown", reply_markup=main_menu())
 
 
 @bot.message_handler(func=lambda m: m.text == "📄 የመዝገቡ")
@@ -134,9 +200,38 @@ def handle_register_info(message):
         f"📄 *የመዝገቡ መረጃ:*\n"
         f"• መለያ ID: `{message.from_user.id}`\n"
         f"• ስም: *{u['name']}*\n"
+        f"• ስልክ: *{u['phone']}*\n\n"
+        "ስልክ ቁጥርዎን ለመመዝገብ ከታች ያለውን *Share Contact* ቁልፍ ይጫኑ።",
+        parse_mode="Markdown",
+        reply_markup=share_contact_menu(),
+    )
+
+
+@bot.message_handler(content_types=["contact"])
+def handle_contact(message):
+    contact = message.contact
+    if not contact:
+        return
+    uid = message.from_user.id
+    u = get_user(message)
+    with state_lock:
+        u["phone"] = contact.phone_number
+        if contact.first_name:
+            u["name"] = contact.first_name
+    bot.send_message(
+        message.chat.id,
+        f"✅ ስልክ ቁጥርዎ ተመዝግቧል!\n"
+        f"• ስም: *{u['name']}*\n"
         f"• ስልክ: *{u['phone']}*",
         parse_mode="Markdown",
+        reply_markup=main_menu(),
     )
+
+
+@bot.message_handler(func=lambda m: m.text == "💰 ቀሪ ሂሳብ")
+def handle_balance(message):
+    u = get_user(message)
+    bot.send_message(message.chat.id, format_account_info(u), parse_mode="Markdown")
 
 
 @bot.message_handler(func=lambda m: m.text == "📤 ገቢ ለማድረግ")
@@ -268,6 +363,175 @@ def handle_payment_proof(message):
         )
 
 
+@bot.message_handler(func=lambda m: m.text == "🎲 ይጫወቱ")
+def handle_play_menu(message):
+    u = get_user(message)
+    total_bal = u["main_wallet"] + u["game_wallet"]
+    kb = types.InlineKeyboardMarkup(row_width=3)
+    kb.add(
+        types.InlineKeyboardButton("10 ብር", callback_data="stake_10"),
+        types.InlineKeyboardButton("20 ብር", callback_data="stake_20"),
+        types.InlineKeyboardButton("50 ብር", callback_data="stake_50"),
+    )
+    bot.send_message(
+        message.chat.id,
+        f"🎲 *የመወራረጃ ብር መጠን ይምረጡ:*\n"
+        f"💰 አጠቃላይ ባላንስ: *{total_bal:.2f} ብር*\n"
+        f"🎟 ካርቴላ: *1 - 600* (እስከ *{MAX_CARDS_PER_USER}* ካርቴላ ብቻ)",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("stake_"))
+def on_stake_chosen(call):
+    stake = float(call.data.split("_")[1])
+    uid = call.from_user.id
+    cid = call.message.chat.id
+    u = get_user_by_id(uid, call.from_user.first_name)
+
+    with state_lock:
+        total_bal = u["main_wallet"] + u["game_wallet"]
+        if total_bal < stake:
+            bot.answer_callback_query(call.id, "Insufficient balance!", show_alert=True)
+            bot.send_message(
+                cid,
+                f"❌ *Insufficient balance!* (ባላንስ በቂ አይደለም)\n"
+                f"አስፈላጊ መጠን: *{stake:.0f} ብር* | የአሁን ባላንስ: *{total_bal:.2f} ብር*\n"
+                "መጀመሪያ *📤 ገቢ ለማድረግ* ይጫኑ።",
+                parse_mode="Markdown",
+            )
+            return
+
+        game_id = "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6))
+        game_sessions[uid] = {
+            "stake": stake,
+            "game_id": game_id,
+            "cards": [],
+            "called": [],
+        }
+
+    bot.answer_callback_query(call.id, f"መወራረጃ {stake:.0f} ብር ተመርጧል")
+    bot.send_message(
+        cid,
+        f"🎮 *GAME ID:* `{game_id}` | *መወራረጃ:* *{stake:.0f} ብር*\n"
+        f"እስከ *{MAX_CARDS_PER_USER} ካርቴላ* (1 - 600) መምረጥ ይችላሉ። ከታች ይምረጡ፦",
+        parse_mode="Markdown",
+        reply_markup=card_selection_kb(),
+    )
+
+
+def try_add_card(uid, cid, first_name, card_num):
+    u = get_user_by_id(uid, first_name)
+    if card_num < 1 or card_num > 600:
+        return False, "⚠️ የካርቴላ ቁጥር ከ *1 እስከ 600* ብቻ መሆን አለበት።"
+
+    with state_lock:
+        sess = game_sessions.get(uid)
+        if not sess:
+            return False, "መጀመሪያ *🎲 ይጫወቱ* ተጭነው የብር መጠን ይምረጡ።"
+
+        if len(sess["cards"]) >= MAX_CARDS_PER_USER:
+            return False, f"🚫 በአንድ ጨዋታ እስከ *{MAX_CARDS_PER_USER} ካርቴላ ብቻ* መምረጥ ይቻላል።"
+
+        if card_num in sess["cards"]:
+            return False, f"⚠️ Kartela #{card_num} ቀድሞ ተመርጧል። ሌላ ቁጥር ይምረጡ።"
+
+        stake = sess["stake"]
+        if u["game_wallet"] < stake:
+            needed = stake - u["game_wallet"]
+            if u["main_wallet"] < needed:
+                return (
+                    False,
+                    f"❌ *Insufficient balance!* (ባላንስ በቂ አይደለም)\n"
+                    f"የካርቴላ ዋጋ: *{stake:.0f} ብር* | ቀሪ ባላንስ: *{u['main_wallet'] + u['game_wallet']:.2f} ብር*",
+                )
+            u["main_wallet"] -= needed
+            u["game_wallet"] += needed
+
+        u["game_wallet"] -= stake
+        sess["cards"].append(card_num)
+        add_tx(u, f"ካርቴላ #{card_num} ({sess['game_id']})", stake)
+        cards_list = list(sess["cards"])
+        called_set = set(sess["called"])
+
+    header = (
+        f"✅ *Kartela #{card_num}* ተመርጧል! (ክፍያ: *{stake:.0f} ብር*)\n"
+        f"🃏 የተመረጡ ካርቴላዎች ({len(cards_list)}/{MAX_CARDS_PER_USER}): *{cards_list}*\n"
+        f"💰 ቀሪ ዋና ቦርሳ: *{u['main_wallet']:.2f} ብር* | 🎮 የመጫወቻ ኪስ: *{u['game_wallet']:.2f} ብር*\n\n"
+    )
+    return True, header + format_card_text(card_num, called_set)
+
+
+@bot.callback_query_handler(func=lambda call: call.data in ["pick_rand_card", "pick_type_card"])
+def on_pick_card_mode(call):
+    uid = call.from_user.id
+    cid = call.message.chat.id
+    with state_lock:
+        sess = game_sessions.get(uid)
+        if not sess:
+            bot.answer_callback_query(call.id, "መጀመሪያ 🎲 ይጫወቱ ይንኩ", show_alert=True)
+            return
+        if len(sess["cards"]) >= MAX_CARDS_PER_USER:
+            bot.answer_callback_query(
+                call.id, f"እስከ {MAX_CARDS_PER_USER} ካርቴላ ብቻ መምረጥ ይቻላል!", show_alert=True
+            )
+            return
+
+    if call.data == "pick_rand_card":
+        with state_lock:
+            used = set(game_sessions[uid]["cards"])
+            avail = [n for n in range(1, 601) if n not in used]
+        card_num = random.choice(avail)
+        ok, msg = try_add_card(uid, cid, call.from_user.first_name, card_num)
+        bot.answer_callback_query(call.id, f"Kartela #{card_num}")
+        bot.send_message(cid, msg, parse_mode="Markdown", reply_markup=card_selection_kb())
+    else:
+        with state_lock:
+            waiting_card_input[uid] = cid
+        bot.answer_callback_query(call.id, "ካርቴላ ቁጥር ላክ")
+        bot.send_message(cid, "ከ *1 እስከ 600* ያለውን የካርቴላ ቁጥር አሁን በጽሑፍ ላክ፦", parse_mode="Markdown")
+
+
+@bot.message_handler(
+    func=lambda m: m.from_user.id in waiting_card_input and m.text and m.text.strip().isdigit()
+)
+def handle_typed_card(message):
+    uid = message.from_user.id
+    cid = waiting_card_input.pop(uid, message.chat.id)
+    card_num = int(message.text.strip())
+    ok, msg = try_add_card(uid, cid, message.from_user.first_name, card_num)
+    bot.send_message(cid, msg, parse_mode="Markdown", reply_markup=card_selection_kb())
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "draw_next_num")
+def on_draw_next_num(call):
+    uid = call.from_user.id
+    cid = call.message.chat.id
+    with state_lock:
+        sess = game_sessions.get(uid)
+        if not sess or not sess["cards"]:
+            bot.answer_callback_query(call.id, "መጀመሪያ ቢያንስ 1 ካርቴላ ምረጥ", show_alert=True)
+            return
+        remaining = [n for n in range(1, 76) if n not in sess["called"]]
+        if not remaining:
+            bot.answer_callback_query(call.id, "75 ቁጥሮች ተጠርተዋል", show_alert=True)
+            return
+        num = random.choice(remaining)
+        sess["called"].append(num)
+        called_cnt = len(sess["called"])
+        recent = ", ".join(f"{letter_for_num(x)}-{x}" for x in sess["called"][-6:])
+
+    bot.answer_callback_query(call.id, f"{letter_for_num(num)}-{num}")
+    bot.send_message(
+        cid,
+        f"📣 የተጠራ ቁጥር: *{letter_for_num(num)}-{num}* (`{called_cnt}/75`)\n"
+        f"🕒 የቅርብ ጥሪዎች: `{recent}`",
+        parse_mode="Markdown",
+        reply_markup=card_selection_kb(),
+    )
+
+
 @bot.message_handler(func=lambda m: m.text == "📥 ወጪ ለማድረግ")
 def handle_withdraw_ask(message):
     u = get_user(message)
@@ -300,7 +564,7 @@ def handle_withdraw_amount(message):
         if amt > u["main_wallet"]:
             bot.send_message(
                 message.chat.id,
-                f"❌ በቂ ባላንስ የለዎትም። ቀሪ ሂሳብ: *{u['main_wallet']:.2f} ብር*",
+                f"❌ *Insufficient balance!* ቀሪ ሂሳብ: *{u['main_wallet']:.2f} ብር*",
                 parse_mode="Markdown",
             )
             return
@@ -319,10 +583,9 @@ def handle_withdraw_amount(message):
 def handle_rules(message):
     rules_text = (
         "🏆 *የአሸናፊያ ህጎች (Bingo Rules):*\n\n"
-        "1. ካርቴላ (1–600) ይምረጡ እና የመግቢያ ክፍያ ይክፈሉ።\n"
+        f"1. በ *🎲 ይጫወቱ* የብር መጠን ይምረጡ እና እስከ *{MAX_CARDS_PER_USER} ካርቴላ* (1–600) ይምረጡ።\n"
         "2. በጨዋታ ጊዜ የሚጠሩትን ቁጥሮች በካርቴላዎ ላይ ይከታተሉ።\n"
-        "3. አንድ ሙሉ መስመር (አግድም፣ ቋሚ፣ ሰያፍ) ወይም 4 ማዕዘን ሲያሟሉ *BINGO* ይበሉ።\n"
-        "4. የተረጋገጠ አሸናፊ የዙሩን ሽልማት ያገኛል።"
+        "3. አንድ ሙሉ መስመር (አግድም፣ ቋሚ፣ ሰያፍ) ወይም 4 ማዕዘን ሲያሟሉ ያሸንፋሉ።"
     )
     bot.send_message(message.chat.id, rules_text, parse_mode="Markdown")
 
@@ -362,48 +625,9 @@ def handle_invite(message):
     )
 
 
-@bot.message_handler(func=lambda m: m.text == "🎲 ይጫወቱ")
-def handle_play(message):
-    u = get_user(message)
-    with state_lock:
-        total_bal = u["main_wallet"] + u["game_wallet"]
-        if total_bal < 10:
-            bot.send_message(
-                message.chat.id,
-                "⚠️ ለመጫወት ቢያንስ *10 ብር* ያስፈልጋል። መጀመሪያ *📤 ገቢ ለማድረግ* ይጫኑ።",
-                parse_mode="Markdown",
-            )
-            return
-        if u["game_wallet"] < 10:
-            transfer = min(u["main_wallet"], 20.0 - u["game_wallet"])
-            if transfer > 0:
-                u["main_wallet"] -= transfer
-                u["game_wallet"] += transfer
-        game_id = "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6))
-        called_num = random.randint(1, 75)
-        letter = (
-            "B"
-            if called_num <= 15
-            else "I"
-            if called_num <= 30
-            else "N"
-            if called_num <= 45
-            else "G"
-            if called_num <= 60
-            else "O"
-        )
-
-    bot.send_message(
-        message.chat.id,
-        f"🎲 *ጨዋታ ተጀምሯል!* (GAME ID: `{game_id}`)\n"
-        f"🎮 የመጫወቻ ኪስ: *{u['game_wallet']:.2f} ብር*\n"
-        f"📣 የመጀመሪያ ጥሪ: *{letter}-{called_num}*",
-        parse_mode="Markdown",
-    )
-
-
 print("Bot running...")
 bot.infinity_polling(none_stop=True)
+
 
 
 
