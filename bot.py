@@ -5,7 +5,6 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import telebot
 from telebot import types
-
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not TOKEN:
     raise ValueError("BOT_TOKEN environment variable is missing!")
